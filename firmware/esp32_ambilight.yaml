@@ -601,6 +601,7 @@ interval:
             // Ignorar micro-corte de 1..2 frames sin destruir sF ni vF
           } else if (isBlack) {
             if (consecutiveVideoFrames > 0) consecutiveVideoFrames--;
+            if (consecutiveStrongVideoFrames > 0) consecutiveStrongVideoFrames--;
             if (consecutiveStaticFrames > 0) consecutiveStaticFrames--;
             uniformShiftFrames = 0;
           } else {
@@ -609,8 +610,10 @@ interval:
             int dColorTC = abs(supR - cenR) + abs(supG - cenG) + abs(supB - cenB);
             spatialContrast = std::max({dColorIS, dColorLR, dColorTC});
 
-            // 1. hasSpatialDiversity: Contraste multizona real verificado en la cabeza de la tira (IZQ/SUP/DER).
-            bool hasSpatialDiversity = (dColorIS >= 28 || dColorLR >= 32 || rawSpread >= 42);
+            // 1. hasPerimeterDiversity: Contraste multizona real verificado en la cabeza/perímetro limpio (IZQ/SUP/DER),
+            //    excluyendo la cola CEN (LEDs 26..36), más sensible al bit-slip de 50Hz sin GND.
+            bool hasPerimeterDiversity = (dColorIS >= 32 || dColorLR >= 36);
+            bool hasSpatialDiversity = (hasPerimeterDiversity || rawSpread >= 48);
 
             // 2. isPerimeterUniform: Todos los bordes tienen el mismo color.
             isPerimeterUniform = (dColorIS <= 16 && dColorLR <= 20 && rawSpread <= 28);
@@ -639,11 +642,25 @@ interval:
             // 7. isTrulyStatic: Perímetro uniforme, congelado frame a frame y sin deriva respecto a staticRef:
             isTrulyStatic = (isPerimeterUniform && headDelta <= 8 && tempDelta <= 12 && dFromStaticRef <= 12);
 
+            // Ventana de rampa de encendido al salir de Standby (primeros 25 frames ~1.0s):
+            // Una lámpara estática Govee hace fade-in uniforme (0->color) durante 0.5..1.0s.
+            // Durante ese fade-in solo cuenta diversidad espacial real (hasPerimeterDiversity),
+            // evitando falsos Standby -> Vídeo al encender una luz estática.
+            bool inStandbyPowerOnRamp = (currentMode == "Standby" && consecutiveAwakeFrames <= 25);
+
             if (currentMode == "Estático") {
-              if (hasSpatialDiversity) {
+              if (hasPerimeterDiversity) {
                 consecutiveStrongVideoFrames++;
-              } else if (isTrulyStatic) {
+              } else if (isTrulyStatic || isPerimeterUniform) {
+                consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
+              } else {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 2);
+              }
+            } else if (inStandbyPowerOnRamp) {
+              if (hasPerimeterDiversity) {
+                consecutiveStrongVideoFrames++;
+              } else if (isTrulyStatic || isPerimeterUniform) {
+                consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 3);
               }
             } else {
               if (hasSpatialDiversity || isCoherentFullStripMotion || (hasHeadMotion && tempDelta >= 10)) {
@@ -654,30 +671,37 @@ interval:
             }
             consecutiveStrongVideoFrames = std::min(consecutiveStrongVideoFrames, 100);
 
-            if (isVideoActivity) {
-              consecutiveVideoFrames++;
-              if (consecutiveVideoFrames >= 6) {
-                lastVideoActivityTime = now;
-              }
-            } else if (isTrulyStatic) {
-              consecutiveVideoFrames = std::max(0, consecutiveVideoFrames - 3);
-            }
-
-            if (isCoherentFullStripMotion || (isPerimeterUniform && dFromStaticRef >= 14) ||
-                (hasSpatialDiversity && consecutiveStrongVideoFrames >= 4) ||
-                (isVideoActivity && consecutiveVideoFrames >= 8)) {
-              // En modo Vídeo (tanto multizona como full_screen: true), cualquier corte de plano (dt>=12 con contrast<=12)
-              // o deriva de color/brillo de cámara (>=14 respecto a staticRef) reinicia sF a 0 inmediatamente:
+            if (inStandbyPowerOnRamp) {
+              // Ignorar la rampa uniforme de encendido; fijar referencia al terminar el fade-in:
+              consecutiveVideoFrames = 0;
               consecutiveStaticFrames = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
-            } else if (isTrulyStatic) {
-              consecutiveStaticFrames++;
-              if (consecutiveStaticFrames >= 12) {
-                consecutiveVideoFrames = 0;
-                consecutiveStrongVideoFrames = 0;
+            } else {
+              if (isVideoActivity) {
+                consecutiveVideoFrames++;
+                if (consecutiveVideoFrames >= 6) {
+                  lastVideoActivityTime = now;
+                }
+              } else if (isTrulyStatic || (currentMode == "Estático" && isPerimeterUniform)) {
+                consecutiveVideoFrames = std::max(0, consecutiveVideoFrames - 3);
               }
-            } else if (isVideoActivity) {
-              consecutiveStaticFrames = std::max(0, consecutiveStaticFrames - 3);
+
+              if (isCoherentFullStripMotion || (isPerimeterUniform && dFromStaticRef >= 14) ||
+                  (hasSpatialDiversity && consecutiveStrongVideoFrames >= 4) ||
+                  (isVideoActivity && consecutiveVideoFrames >= 8)) {
+                // En modo Vídeo (tanto multizona como full_screen: true), cualquier corte de plano (dt>=12 con contrast<=12)
+                // o deriva de color/brillo de cámara (>=14 respecto a staticRef) reinicia sF a 0 inmediatamente:
+                consecutiveStaticFrames = 0;
+                staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
+              } else if (isTrulyStatic) {
+                consecutiveStaticFrames++;
+                if (consecutiveStaticFrames >= 12) {
+                  consecutiveVideoFrames = 0;
+                  consecutiveStrongVideoFrames = 0;
+                }
+              } else if (isVideoActivity) {
+                consecutiveStaticFrames = std::max(0, consecutiveStaticFrames - 3);
+              }
             }
           }
 
@@ -689,16 +713,19 @@ interval:
           std::string targetCandidate = currentMode;
 
           if (currentMode == "Standby") {
-            // Salida de Standby al detectar luz/señal continua en la cabeza de la tira (>15 frames ~600ms):
+            // Salida de Standby:
+            // - Vía rápida (~0.6s): si hay diversidad espacial multizona real sostenida (>=12 frames) -> Vídeo.
+            // - Tras la rampa de encendido (>1.0s): si sigue habiendo movimiento/deriva real -> Vídeo;
+            //   si se estabiliza uniforme y congelado durante 15 frames (~0.6s) -> Estático (sin falso Vídeo al encender lámpara).
             if (!isBlack && consecutiveAwakeFrames >= 15) {
-              if (consecutiveStrongVideoFrames >= 4 || consecutiveVideoFrames >= 6 || tempDelta >= 8 || isCoherentFullStripMotion) {
-                // Hay señal de vídeo activa o cambio de plano -> Vídeo inmediato
+              if (consecutiveStrongVideoFrames >= 12) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveStaticFrames >= 25 && isTrulyStatic) {
-                // Solo si la tira está 100% congelada y sin cambios durante ~1 segundo entra a Estático
+              } else if (consecutiveAwakeFrames >= 38 && (consecutiveStrongVideoFrames >= 10 || consecutiveVideoFrames >= 10)) {
+                targetCandidate = "Vídeo";
+              } else if (consecutiveAwakeFrames >= 40 && consecutiveStaticFrames >= 15 && isTrulyStatic) {
                 targetCandidate = "Estático";
-              } else if (consecutiveAwakeFrames >= 40) {
-                // Más de 1.5s encendido sin haberse congelado -> Asumir Vídeo (tira ambilight activa)
+              } else if (consecutiveAwakeFrames >= 65) {
+                // Más de 2.6s encendido sin congelarse en estático -> Asumir Vídeo activo
                 targetCandidate = "Vídeo";
               }
             }
@@ -707,10 +734,9 @@ interval:
             if (consecutiveBlackFrames >= 100) {
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStrongVideoFrames >= 8) {
-              // Conmuta a Vídeo ante ~0.3s (8 frames) de contraste espacial multizona real (hasSpatialDiversity).
-              // Cambiar de color estático en la app Govee tiene contrast=0 (sin diversidad espacial),
-              // por lo que consecutiveStrongVideoFrames permanece en 0 y se mantiene 100% en Estático.
+            } else if (consecutiveStrongVideoFrames >= 25) {
+              // Conmuta a Vídeo ante ~1.0s (25 frames) de contraste espacial real en perímetro limpio (IZQ/SUP/DER).
+              // Inmune a barridos transitorios de batimiento 50Hz sin GND (300..600ms) y a cambios de color estático.
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
@@ -726,9 +752,9 @@ interval:
 
           if (targetCandidate != currentMode || id(govee_hardware_state).state != currentMode) {
             if (targetCandidate != currentMode) {
-              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, sF=%d, bF=%d)",
+              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d)",
                        currentMode.c_str(), targetCandidate.c_str(), spatialContrast, tempDelta,
-                       consecutiveVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
+                       consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
               currentMode = targetCandidate;
               currentSignalActive = (currentMode != "Standby");
               if (currentMode != "Standby") {
@@ -749,9 +775,9 @@ interval:
 
           static uint32_t lastDiagPrint = 0;
           if (now - lastDiagPrint >= 2000) {
-            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, sF=%d, bF=%d)",
+            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d)",
                      currentMode.c_str(), spatialContrast, tempDelta,
-                     consecutiveVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
+                     consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
             lastDiagPrint = now;
           }
 
