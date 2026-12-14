@@ -313,6 +313,7 @@ interval:
           static uint32_t strongVideoStartTime = 0;
           static uint32_t fullScreenVideoStartTime = 0;
           static uint32_t staticStartTime = 0;
+          static uint32_t awakeStartTime = 0;
           static uint32_t staticAnchorWord = 0;
           static uint32_t droppedSpkCount = 0;
           static uint32_t droppedSlipCount = 0;
@@ -338,16 +339,18 @@ interval:
             if (ledsLeidos >= 8) {
               lastValidFrameTime = now;
             }
-            // Si la línea está en silencio real (<8 LEDs) más de 5s -> Standby automático:
-            if (now - lastValidFrameTime > 5000) {
+            // Si la línea está en silencio real (<8 LEDs) más de 15s -> Standby automático
+            // (en apagado real Govee envía negro (0,0,0) entrando a Standby en ~4s; 15s evita falsos Standby por ráfagas 50Hz):
+            if (now - lastValidFrameTime > 15000) {
               if (currentMode != "Standby") {
-                ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> Standby (sin señal > 5s)", currentMode.c_str());
+                ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> Standby (sin señal > 15s)", currentMode.c_str());
                 currentMode = "Standby";
                 currentSignalActive = false;
                 consecutiveVideoFrames = 0;
                 consecutiveStaticFrames = 0;
                 consecutiveStrongVideoFrames = 0;
                 consecutiveAwakeFrames = 0;
+                awakeStartTime = 0;
                 strongVideoStartTime = 0;
                 fullScreenVideoStartTime = 0;
                 staticStartTime = 0;
@@ -709,7 +712,11 @@ interval:
           // Salida de Standby por señal activa sostenida en la cabeza de la tira (IZQ/SUP):
           if (isBlack) {
             consecutiveAwakeFrames = 0;
+            awakeStartTime = 0;
           } else {
+            if (consecutiveAwakeFrames == 0 || awakeStartTime == 0) {
+              awakeStartTime = now;
+            }
             consecutiveAwakeFrames++;
           }
           consecutiveAwakeFrames = std::min(consecutiveAwakeFrames, 100);
@@ -718,6 +725,7 @@ interval:
           static uint32_t lastVideoActivityTime = 0;
           static int staticRefR = -1, staticRefG = -1, staticRefB = -1;
           static int staticAnchorR = -1, staticAnchorG = -1, staticAnchorB = -1;
+          static int driftRefR = -1, driftRefG = -1, driftRefB = -1;
           static int uniformShiftFrames = 0;
           static int uniformColorChanges = 0;
           static uint32_t lastUniformChangeTime = 0;
@@ -772,11 +780,11 @@ interval:
             // 7. isTrulyStatic: Perímetro uniforme, congelado frame a frame y sin deriva respecto a staticRef:
             isTrulyStatic = (isPerimeterUniform && headDelta <= 8 && tempDelta <= 12 && dFromStaticRef <= 12);
 
-            // Ventana de rampa de encendido al salir de Standby (primeros 28 frames ~1.0s a 36ms):
+            // Ventana de rampa de encendido al salir de Standby (primeros 1.0s de reloj real):
             // Una lámpara estática Govee hace fade-in uniforme (0->color) durante 0.5..1.0s.
             // Durante ese fade-in solo cuenta diversidad espacial real (hasPerimeterDiversity),
             // evitando falsos Standby -> Vídeo al encender una luz estática.
-            bool inStandbyPowerOnRamp = (currentMode == "Standby" && consecutiveAwakeFrames <= 28);
+            bool inStandbyPowerOnRamp = (currentMode == "Standby" && (awakeStartTime == 0 || (now - awakeStartTime <= 1000)));
 
             if (currentMode == "Estático") {
               // Si 29 de los 36 LEDs (SUP+DER+CEN) están congelados e idénticos (isBodyFrozenUniform),
@@ -811,8 +819,31 @@ interval:
               fullScreenVideoStartTime = 0;
               consecutiveStaticFrames = 0;
               staticStartTime = 0;
+              uniformColorChanges = 0;
+              lastUniformChangeTime = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
+              driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
             } else {
+              // Detector de cambios de escena suaves en full_screen: true (incluso con dt=4 por frame):
+              // Cuenta saltos de color distintos (>=22 RGB) espaciados >=700ms entre sí.
+              // Un cambio manual de lámpara estática en la app cuenta como 1 (o 2) y caduca tras 4.5s;
+              // un vídeo en pantalla completa acumula >=3 cambios seguidos en ~2.5..3.5s.
+              if (driftRefR < 0) {
+                driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
+              }
+              if (isPerimeterUniform) {
+                int dFromDriftRef = abs(izqR - driftRefR) + abs(izqG - driftRefG) + abs(izqB - driftRefB);
+                if (dFromDriftRef >= 22 && (lastUniformChangeTime == 0 || (now - lastUniformChangeTime >= 700))) {
+                  uniformColorChanges++;
+                  lastUniformChangeTime = now;
+                  driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
+                } else if (uniformColorChanges > 0 && (now - lastUniformChangeTime > 4500)) {
+                  uniformColorChanges = 0;
+                  lastUniformChangeTime = 0;
+                  driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
+                }
+              }
+
               if (isVideoActivity) {
                 consecutiveVideoFrames++;
                 if (consecutiveVideoFrames >= 4 && fullScreenVideoStartTime == 0) {
@@ -864,20 +895,21 @@ interval:
           std::string targetCandidate = currentMode;
 
           if (currentMode == "Standby") {
-            // Salida de Standby (base temporal 36ms/frame):
-            // - Vía rápida (~0.6s): si hay diversidad espacial multizona real sostenida (>=14 frames) -> Vídeo.
-            // - Tras la rampa de encendido (>1.0s): si sigue habiendo movimiento/deriva real -> Vídeo;
-            //   si se estabiliza uniforme y congelado durante 12 frames (~0.45s) -> Estático.
-            // - Fallback (~2.6s): solo Vídeo si hubo actividad dinámica real (vF>=6 o svF>=6); si no, Estático.
-            if (!isBlack && consecutiveAwakeFrames >= 16) {
-              if (consecutiveStrongVideoFrames >= 14) {
+            // Salida de Standby basada en tiempo real (independiente de dtMs):
+            // - Vía rápida (~0.6s): diversidad espacial multizona real sostenida (>=10 frames) -> Vídeo.
+            // - Tras rampa de encendido (>1.2s y >=5 tramas limpias): si hay movimiento/cambios de escena -> Vídeo;
+            //   si lleva >=1.6s uniforme y congelado (>=8 tramas estáticas) -> Estático.
+            // - Fallback (3.5s max): nunca tarda 30..60s en despertar.
+            if (!isBlack && awakeStartTime > 0 && consecutiveAwakeFrames >= 5) {
+              uint32_t awakeMs = now - awakeStartTime;
+              if (consecutiveStrongVideoFrames >= 10) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveAwakeFrames >= 42 && (consecutiveStrongVideoFrames >= 11 || consecutiveVideoFrames >= 11)) {
+              } else if (awakeMs >= 1200 && (consecutiveStrongVideoFrames >= 6 || consecutiveVideoFrames >= 6 || uniformColorChanges >= 2)) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveAwakeFrames >= 40 && consecutiveStaticFrames >= 12 && isTrulyStatic) {
+              } else if (awakeMs >= 1600 && consecutiveStaticFrames >= 8 && isTrulyStatic) {
                 targetCandidate = "Estático";
-              } else if (consecutiveAwakeFrames >= 72) {
-                targetCandidate = (consecutiveVideoFrames >= 6 || consecutiveStrongVideoFrames >= 6) ? "Vídeo" : "Estático";
+              } else if (awakeMs >= 3500) {
+                targetCandidate = (consecutiveVideoFrames >= 4 || consecutiveStrongVideoFrames >= 4 || uniformColorChanges >= 1) ? "Vídeo" : "Estático";
               }
             }
           } else if (currentMode == "Estático") {
@@ -886,11 +918,12 @@ interval:
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
             } else if ((consecutiveStrongVideoFrames >= 20 && strongVideoStartTime > 0 && (now - strongVideoStartTime >= 1200)) ||
-                       (consecutiveVideoFrames >= 12 && fullScreenVideoStartTime > 0 && (now - fullScreenVideoStartTime >= 2000))) {
-              // Conmuta a Vídeo en dos escenarios limpios (tramas con bit-slip/picos ya descartadas antes de median5):
+                       (consecutiveVideoFrames >= 12 && fullScreenVideoStartTime > 0 && (now - fullScreenVideoStartTime >= 2000)) ||
+                       (uniformColorChanges >= 3)) {
+              // Conmuta a Vídeo en tres escenarios limpios (tramas con bit-slip/picos ya descartadas antes de median5):
               // 1. Vídeo multizona (Part): >=20 tramas limpias y >=1.2s de contraste real en perímetro (IZQ/SUP/DER).
-              // 2. Vídeo pantalla completa (full_screen: true): >=16 tramas limpias y >=2.0s continuos de cambios de plano
-              //    (un cambio manual puntual de color estático en la app se asienta en <0.8s y reinicia fullScreenVideoStartTime).
+              // 2. Vídeo pantalla completa rápido: >=12 tramas limpias y >=2.0s de actividad continua.
+              // 3. Vídeo pantalla completa suave (dt=4/frame): >=3 cambios de color distintos (>=22 RGB, espaciados >=700ms).
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
@@ -907,10 +940,10 @@ interval:
 
           if (targetCandidate != currentMode || id(govee_hardware_state).state != currentMode) {
             if (targetCandidate != currentMode) {
-              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u, spk=%d, aExp=%d, hExp=%d | IZQ=%d,%d,%d SUP=%d,%d,%d DER=%d,%d,%d CEN=%d,%d,%d)",
+              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, uChg=%d, dtMs=%u, spk=%d, aExp=%d, hExp=%d | IZQ=%d,%d,%d SUP=%d,%d,%d DER=%d,%d,%d CEN=%d,%d,%d)",
                        currentMode.c_str(), targetCandidate.c_str(), spatialContrast, tempDelta,
                        consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
-                       (unsigned)lastFrameInterval, rawSpikes, anchorExplained, headExplained,
+                       uniformColorChanges, (unsigned)lastFrameInterval, rawSpikes, anchorExplained, headExplained,
                        izqR, izqG, izqB, supR, supG, supB, derR, derG, derB, cenR, cenG, cenB);
               currentMode = targetCandidate;
               currentSignalActive = (currentMode != "Standby");
@@ -926,12 +959,15 @@ interval:
               consecutiveBlackFrames = 0;
               uniformShiftFrames = 0;
               uniformColorChanges = 0;
+              lastUniformChangeTime = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
               staticAnchorR = izqR; staticAnchorG = izqG; staticAnchorB = izqB;
+              driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
               if (currentMode == "Estático" && rawMaxDiff <= 16 && headWord != 0) {
                 staticAnchorWord = headWord;
               } else if (currentMode == "Standby") {
                 consecutiveAwakeFrames = 0;
+                awakeStartTime = 0;
                 staticAnchorWord = 0;
               }
             }
@@ -940,10 +976,10 @@ interval:
           }
 
           if (now - lastDiagPrint >= 2000) {
-            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u, dropSpk=%u, dropSlip=%u)",
+            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, uChg=%d, dtMs=%u, dropSpk=%u, dropSlip=%u)",
                      currentMode.c_str(), spatialContrast, tempDelta,
                      consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
-                     (unsigned)lastFrameInterval, (unsigned)droppedSpkCount, (unsigned)droppedSlipCount);
+                     uniformColorChanges, (unsigned)lastFrameInterval, (unsigned)droppedSpkCount, (unsigned)droppedSlipCount);
             lastDiagPrint = now;
           }
 
