@@ -309,6 +309,11 @@ interval:
           static int consecutiveVideoFrames = 0;
           static int consecutiveStaticFrames = 0;
           static int consecutiveStrongVideoFrames = 0;
+          static uint32_t strongVideoStartTime = 0;
+          static uint32_t staticAnchorWord = 0;
+          static uint32_t droppedSpkCount = 0;
+          static uint32_t droppedSlipCount = 0;
+          static uint32_t lastDiagPrint = 0;
 
           uint32_t now = millis();
           uint32_t tLoopStart = now;
@@ -334,6 +339,8 @@ interval:
                 consecutiveVideoFrames = 0;
                 consecutiveStaticFrames = 0;
                 consecutiveStrongVideoFrames = 0;
+                strongVideoStartTime = 0;
+                staticAnchorWord = 0;
                 id(govee_signal_active).publish_state(false);
                 id(govee_hardware_state).publish_state("Standby");
               }
@@ -361,6 +368,105 @@ interval:
             }
             return 1 + pos;
           };
+
+          // =========================================================================
+          // AUDITORÍA FÍSICA DE TRAMA CRUDA WS2811 (36 LEDs, ANTES DE MEDIAN5)
+          // Inmuniza contra bit-slip acumulativo sin GND (rotación cíclica 1..23 bits),
+          // vuelcos MSB (1..2 bits), saturación de rail (0xFFFFFF/0x000000) y picos aislados.
+          // =========================================================================
+          auto packGRB = [](uint8_t g, uint8_t r, uint8_t b) -> uint32_t {
+            return ((uint32_t)g << 16) | ((uint32_t)r << 8) | (uint32_t)b;
+          };
+          auto wordRgbDist = [](uint32_t a, uint32_t b) -> int {
+            return abs((int)((a >> 16) & 0xFF) - (int)((b >> 16) & 0xFF)) +
+                   abs((int)((a >> 8) & 0xFF) - (int)((b >> 8) & 0xFF)) +
+                   abs((int)(a & 0xFF) - (int)(b & 0xFF));
+          };
+          auto isBitSlipOrFlip = [&](uint32_t w, uint32_t ref, bool allowHighClamp) -> bool {
+            if (ref == 0) return false;
+            if (wordRgbDist(w, ref) <= 24) return true;
+            // 1. Vuelco de 1..2 bits (ej. MSB bit 7/6/5: 255->127, 215->255, 0->128):
+            if (__builtin_popcount(w ^ ref) <= 2) return true;
+            // 2. Saturación unidireccional 0->1 (solo frente a staticAnchorWord en Estático; ej. 0xFFFF00 -> 0xFFFFFF):
+            if (allowHighClamp) {
+              int refOnes = __builtin_popcount(ref);
+              if (refOnes >= 8 && refOnes <= 18 && (ref & ~w) == 0) return true;
+            }
+            // 3. Rotación cíclica WS2811 de 1..23 bits (bit-slip serial, tolerando hasta 2 bits extra):
+            if (ref != 0xFFFFFF) {
+              for (int k = 1; k < 24; k++) {
+                uint32_t rot = ((ref << k) | (ref >> (24 - k))) & 0xFFFFFF;
+                if (__builtin_popcount(w ^ rot) <= 2) return true;
+              }
+            }
+            return false;
+          };
+
+          uint32_t rawWords[36];
+          for (int i = 0; i < TOTAL_LEDS_LOOP; i++) {
+            int k = getLedIndex(i);
+            rawWords[i] = packGRB(ledData[k * 3 + 0], ledData[k * 3 + 1], ledData[k * 3 + 2]);
+          }
+
+          // Referencia cruda de cabeza (primer par estable en IZQ, o LED 2 por defecto):
+          uint32_t headWord = rawWords[1];
+          for (int i = 0; i < std::min(nIzq - 1, 6); i++) {
+            if (wordRgbDist(rawWords[i], rawWords[i + 1]) <= 12) {
+              headWord = rawWords[i];
+              break;
+            }
+          }
+
+          int rawSpikes = 0;
+          int rawHugeJumps = 0;
+          int rawMaxDiff = 0;
+          int anchorExplained = 0;
+          int headExplained = 0;
+
+          for (int i = 0; i < TOTAL_LEDS_LOOP; i++) {
+            uint32_t wPrev = rawWords[(i + TOTAL_LEDS_LOOP - 1) % TOTAL_LEDS_LOOP];
+            uint32_t wCurr = rawWords[i];
+            uint32_t wNext = rawWords[(i + 1) % TOTAL_LEDS_LOOP];
+
+            int dPrev = wordRgbDist(wCurr, wPrev);
+            int dNext = wordRgbDist(wCurr, wNext);
+            int dBridge = wordRgbDist(wPrev, wNext);
+            if (dPrev >= 45 && dNext >= 45 && dBridge <= 24) {
+              rawSpikes++;
+            }
+            if (dNext >= 110) {
+              rawHugeJumps++;
+            }
+
+            int dHead = wordRgbDist(wCurr, headWord);
+            if (dHead > rawMaxDiff) rawMaxDiff = dHead;
+
+            if (currentMode == "Estático" && staticAnchorWord != 0 && isBitSlipOrFlip(wCurr, staticAnchorWord, true)) {
+              anchorExplained++;
+            }
+            if (headWord != 0 && isBitSlipOrFlip(wCurr, headWord, false)) {
+              headExplained++;
+            }
+          }
+
+          bool isRawChaos = (rawSpikes >= 2 || rawHugeJumps >= 10);
+          bool isRawBitSlip = (rawMaxDiff >= 24 && (anchorExplained >= 28 || headExplained >= 28));
+
+          if (isRawChaos || isRawBitSlip) {
+            if (isRawChaos) droppedSpkCount++;
+            if (isRawBitSlip) droppedSlipCount++;
+            if (currentMode == "Estático") {
+              consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
+              if (consecutiveStrongVideoFrames == 0) strongVideoStartTime = 0;
+            }
+            if (now - lastDiagPrint >= 2000) {
+              ESP_LOGI("mode", "Govee Hardware: %s [TRAMA RECHAZADA: spk=%d jumps=%d aExp=%d hExp=%d maxD=%d | dropSpk=%u dropSlip=%u dtMs=%u]",
+                       currentMode.c_str(), rawSpikes, rawHugeJumps, anchorExplained, headExplained, rawMaxDiff,
+                       (unsigned)droppedSpkCount, (unsigned)droppedSlipCount, (unsigned)lastFrameInterval);
+              lastDiagPrint = now;
+            }
+            return;
+          }
 
           // WS2811 GRB: Byte 0 = G, Byte 1 = R, Byte 2 = B
           // Mediana espacial por zona (promedia los 3 LEDs centrales tras ordenar cada borde):
@@ -656,12 +762,14 @@ interval:
               // Si 29 de los 36 LEDs (SUP+DER+CEN) están congelados e idénticos (isBodyFrozenUniform),
               // una desviación aislada en IZQ es un corte de fase 50Hz en los primeros 210us, NO vídeo real:
               if (hasPerimeterDiversity && !isBodyFrozenUniform) {
+                if (consecutiveStrongVideoFrames == 0) strongVideoStartTime = now;
                 consecutiveStrongVideoFrames++;
               } else if (isTrulyStatic || isPerimeterUniform || isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
               } else {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 2);
               }
+              if (consecutiveStrongVideoFrames == 0) strongVideoStartTime = 0;
             } else if (inStandbyPowerOnRamp) {
               if (hasPerimeterDiversity && !isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames++;
@@ -704,6 +812,11 @@ interval:
                 if (consecutiveStaticFrames >= 12) {
                   consecutiveVideoFrames = 0;
                   consecutiveStrongVideoFrames = 0;
+                  strongVideoStartTime = 0;
+                  if (currentMode == "Estático" && rawMaxDiff <= 16 && headWord != 0) {
+                    staticAnchorR = izqR; staticAnchorG = izqG; staticAnchorB = izqB;
+                    staticAnchorWord = headWord;
+                  }
                 }
               } else if (isVideoActivity) {
                 consecutiveStaticFrames = std::max(0, consecutiveStaticFrames - 3);
@@ -740,9 +853,9 @@ interval:
             if (consecutiveBlackFrames >= 110) {
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStrongVideoFrames >= 28) {
-              // Conmuta a Vídeo ante ~1.0s (28 frames a 36ms) de contraste espacial real en perímetro limpio (IZQ/SUP/DER).
-              // Inmune a cortes de fase 50Hz sin GND (desacoplo 36ms + mayoría corporal SUP/DER/CEN) y a cambios de color estático.
+            } else if (consecutiveStrongVideoFrames >= 20 && strongVideoStartTime > 0 && (now - strongVideoStartTime >= 1200)) {
+              // Conmuta a Vídeo tras >=20 tramas limpias Y >=1.2s sostenidos de contraste espacial real en perímetro (IZQ/SUP/DER).
+              // Todas las tramas con bit-slip WS2811, saturación de rail o picos aislados se descartan antes de median5.
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
@@ -758,10 +871,11 @@ interval:
 
           if (targetCandidate != currentMode || id(govee_hardware_state).state != currentMode) {
             if (targetCandidate != currentMode) {
-              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u)",
+              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u, spk=%d, aExp=%d, hExp=%d | IZQ=%d,%d,%d SUP=%d,%d,%d DER=%d,%d,%d CEN=%d,%d,%d)",
                        currentMode.c_str(), targetCandidate.c_str(), spatialContrast, tempDelta,
                        consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
-                       (unsigned)lastFrameInterval);
+                       (unsigned)lastFrameInterval, rawSpikes, anchorExplained, headExplained,
+                       izqR, izqG, izqB, supR, supG, supB, derR, derG, derB, cenR, cenG, cenB);
               currentMode = targetCandidate;
               currentSignalActive = (currentMode != "Standby");
               if (currentMode != "Standby") {
@@ -769,23 +883,28 @@ interval:
               }
               consecutiveVideoFrames = 0;
               consecutiveStrongVideoFrames = 0;
+              strongVideoStartTime = 0;
               consecutiveStaticFrames = 0;
               consecutiveBlackFrames = 0;
               uniformShiftFrames = 0;
               uniformColorChanges = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
               staticAnchorR = izqR; staticAnchorG = izqG; staticAnchorB = izqB;
+              if (currentMode == "Estático" && rawMaxDiff <= 16 && headWord != 0) {
+                staticAnchorWord = headWord;
+              } else if (currentMode == "Standby") {
+                staticAnchorWord = 0;
+              }
             }
             id(govee_hardware_state).publish_state(currentMode);
             id(govee_signal_active).publish_state(currentSignalActive);
           }
 
-          static uint32_t lastDiagPrint = 0;
           if (now - lastDiagPrint >= 2000) {
-            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u)",
+            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u, dropSpk=%u, dropSlip=%u)",
                      currentMode.c_str(), spatialContrast, tempDelta,
                      consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
-                     (unsigned)lastFrameInterval);
+                     (unsigned)lastFrameInterval, (unsigned)droppedSpkCount, (unsigned)droppedSlipCount);
             lastDiagPrint = now;
           }
 
