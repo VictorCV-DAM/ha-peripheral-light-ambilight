@@ -312,6 +312,7 @@ interval:
           static int consecutiveAwakeFrames = 0;
           static uint32_t strongVideoStartTime = 0;
           static uint32_t fullScreenVideoStartTime = 0;
+          static uint32_t staticStartTime = 0;
           static uint32_t staticAnchorWord = 0;
           static uint32_t droppedSpkCount = 0;
           static uint32_t droppedSlipCount = 0;
@@ -349,6 +350,7 @@ interval:
                 consecutiveAwakeFrames = 0;
                 strongVideoStartTime = 0;
                 fullScreenVideoStartTime = 0;
+                staticStartTime = 0;
                 staticAnchorWord = 0;
                 id(govee_signal_active).publish_state(false);
                 id(govee_hardware_state).publish_state("Standby");
@@ -808,6 +810,7 @@ interval:
               consecutiveVideoFrames = 0;
               fullScreenVideoStartTime = 0;
               consecutiveStaticFrames = 0;
+              staticStartTime = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
             } else {
               if (isVideoActivity) {
@@ -823,14 +826,18 @@ interval:
                 if (consecutiveVideoFrames == 0) fullScreenVideoStartTime = 0;
               }
 
-              if (isCoherentFullStripMotion || (isPerimeterUniform && dFromStaticRef >= 14) ||
+              if (((isCoherentFullStripMotion || (isPerimeterUniform && dFromStaticRef >= 14)) && consecutiveVideoFrames >= 3) ||
                   (hasSpatialDiversity && consecutiveStrongVideoFrames >= 4) ||
                   (isVideoActivity && consecutiveVideoFrames >= 8)) {
-                // En modo Vídeo (tanto multizona como full_screen: true), cualquier corte de plano (dt>=12 con contrast<=12)
-                // o deriva de color/brillo de cámara (>=14 respecto a staticRef) reinicia sF a 0 inmediatamente:
+                // En modo Vídeo (multizona o full_screen: true), cualquier corte de plano sostenido (>=3 frames)
+                // reinicia sF y staticStartTime; un micro-glitch aislado de 1 frame ya no destruye sF acumulado:
                 consecutiveStaticFrames = 0;
+                staticStartTime = 0;
                 staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
               } else if (isTrulyStatic) {
+                if (consecutiveStaticFrames == 0 || staticStartTime == 0) {
+                  staticStartTime = now;
+                }
                 consecutiveStaticFrames++;
                 if (consecutiveStaticFrames >= 12) {
                   consecutiveVideoFrames = 0;
@@ -844,6 +851,7 @@ interval:
                 }
               } else if (isVideoActivity) {
                 consecutiveStaticFrames = std::max(0, consecutiveStaticFrames - 3);
+                if (consecutiveStaticFrames == 0) staticStartTime = 0;
               }
             }
           }
@@ -890,8 +898,9 @@ interval:
             if (consecutiveBlackFrames >= 110) {
               // ~4.0s de negro absoluto sostenido -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStaticFrames >= 165) {
-              // Transición a Estático: ~6.0s (165 frames a 36ms) de señal perimetral uniforme y congelada.
+            } else if (consecutiveStaticFrames >= 25 && staticStartTime > 0 && (now - staticStartTime >= 6000)) {
+              // Transición a Estático: >=6.0s reales y >=25 tramas limpias de señal perimetral uniforme y congelada
+              // (independiente de la tasa de capturas válidas dtMs).
               targetCandidate = "Estático";
             }
           }
@@ -913,6 +922,7 @@ interval:
               strongVideoStartTime = 0;
               fullScreenVideoStartTime = 0;
               consecutiveStaticFrames = 0;
+              staticStartTime = 0;
               consecutiveBlackFrames = 0;
               uniformShiftFrames = 0;
               uniformColorChanges = 0;
