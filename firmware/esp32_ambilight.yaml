@@ -311,6 +311,7 @@ interval:
           static int consecutiveStrongVideoFrames = 0;
           static int consecutiveAwakeFrames = 0;
           static uint32_t strongVideoStartTime = 0;
+          static uint32_t fullScreenVideoStartTime = 0;
           static uint32_t staticAnchorWord = 0;
           static uint32_t droppedSpkCount = 0;
           static uint32_t droppedSlipCount = 0;
@@ -347,6 +348,7 @@ interval:
                 consecutiveStrongVideoFrames = 0;
                 consecutiveAwakeFrames = 0;
                 strongVideoStartTime = 0;
+                fullScreenVideoStartTime = 0;
                 staticAnchorWord = 0;
                 id(govee_signal_active).publish_state(false);
                 id(govee_hardware_state).publish_state("Standby");
@@ -427,6 +429,7 @@ interval:
           int rawSpikes = 0;
           int rawHugeJumps = 0;
           int rawMaxDiff = 0;
+          int rawDiffLeds = 0;
           int anchorExplained = 0;
           int headExplained = 0;
 
@@ -447,6 +450,7 @@ interval:
 
             int dHead = wordRgbDist(wCurr, headWord);
             if (dHead > rawMaxDiff) rawMaxDiff = dHead;
+            if (dHead >= 24) rawDiffLeds++;
 
             if (currentMode == "Estático" && staticAnchorWord != 0 && isBitSlipOrFlip(wCurr, staticAnchorWord, true)) {
               anchorExplained++;
@@ -456,8 +460,10 @@ interval:
             }
           }
 
-          bool isRawChaos = (rawSpikes >= 3 || rawHugeJumps >= 10);
-          bool isRawBitSlip = (rawMaxDiff >= 24 && (anchorExplained >= 28 || headExplained >= 28));
+          // Solo rechazar bit-slip si >= 6 LEDs (una zona entera capaz de engañar a calcZoneTrimmed) difieren de headWord:
+          // 1..5 LEDs sueltos con glitch ya son descartados limpiamente por la mediana espacial de cada zona.
+          bool isRawChaos = (rawSpikes >= 4 || rawHugeJumps >= 10);
+          bool isRawBitSlip = (rawDiffLeds >= 6 && (anchorExplained >= 28 || headExplained >= 28));
 
           if (isRawChaos || isRawBitSlip) {
             if (isRawChaos) droppedSpkCount++;
@@ -466,16 +472,15 @@ interval:
               consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
               if (consecutiveStrongVideoFrames == 0) strongVideoStartTime = 0;
             } else if (currentMode == "Standby" && isRawBitSlip && !isRawChaos) {
-              // En Standby despertando con lámpara estática encendida (headWord brillante) con bit-slip:
-              // avanzar consecutiveAwakeFrames sin contaminar median5 para despertar a Estático en ~2s (no 38s)
+              // Avanzar solo la ventana de rampa inicial (<=28), nunca disparar el fallback >=72 con tramas descartadas:
               int hMax = std::max({(int)((headWord >> 16) & 0xFF), (int)((headWord >> 8) & 0xFF), (int)(headWord & 0xFF)});
-              if (hMax > 14) {
-                consecutiveAwakeFrames = std::min(consecutiveAwakeFrames + 1, 100);
+              if (hMax > 14 && consecutiveAwakeFrames < 28) {
+                consecutiveAwakeFrames++;
               }
             }
             if (now - lastDiagPrint >= 2000) {
-              ESP_LOGI("mode", "Govee Hardware: %s [TRAMA RECHAZADA: spk=%d jumps=%d aExp=%d hExp=%d maxD=%d | dropSpk=%u dropSlip=%u dtMs=%u]",
-                       currentMode.c_str(), rawSpikes, rawHugeJumps, anchorExplained, headExplained, rawMaxDiff,
+              ESP_LOGI("mode", "Govee Hardware: %s [TRAMA RECHAZADA: spk=%d jumps=%d diffL=%d aExp=%d hExp=%d maxD=%d | dropSpk=%u dropSlip=%u dtMs=%u]",
+                       currentMode.c_str(), rawSpikes, rawHugeJumps, rawDiffLeds, anchorExplained, headExplained, rawMaxDiff,
                        (unsigned)droppedSpkCount, (unsigned)droppedSlipCount, (unsigned)lastFrameInterval);
               lastDiagPrint = now;
             }
@@ -801,16 +806,21 @@ interval:
             if (inStandbyPowerOnRamp) {
               // Ignorar la rampa uniforme de encendido; fijar referencia al terminar el fade-in:
               consecutiveVideoFrames = 0;
+              fullScreenVideoStartTime = 0;
               consecutiveStaticFrames = 0;
               staticRefR = izqR; staticRefG = izqG; staticRefB = izqB;
             } else {
               if (isVideoActivity) {
                 consecutiveVideoFrames++;
+                if (consecutiveVideoFrames >= 4 && fullScreenVideoStartTime == 0) {
+                  fullScreenVideoStartTime = now;
+                }
                 if (consecutiveVideoFrames >= 6) {
                   lastVideoActivityTime = now;
                 }
               } else if (isTrulyStatic || (currentMode == "Estático" && isPerimeterUniform)) {
                 consecutiveVideoFrames = std::max(0, consecutiveVideoFrames - 3);
+                if (consecutiveVideoFrames == 0) fullScreenVideoStartTime = 0;
               }
 
               if (isCoherentFullStripMotion || (isPerimeterUniform && dFromStaticRef >= 14) ||
@@ -826,6 +836,7 @@ interval:
                   consecutiveVideoFrames = 0;
                   consecutiveStrongVideoFrames = 0;
                   strongVideoStartTime = 0;
+                  fullScreenVideoStartTime = 0;
                   if (currentMode == "Estático" && rawMaxDiff <= 16 && headWord != 0) {
                     staticAnchorR = izqR; staticAnchorG = izqG; staticAnchorB = izqB;
                     staticAnchorWord = headWord;
@@ -866,9 +877,12 @@ interval:
             if (consecutiveBlackFrames >= 110) {
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStrongVideoFrames >= 20 && strongVideoStartTime > 0 && (now - strongVideoStartTime >= 1200)) {
-              // Conmuta a Vídeo tras >=20 tramas limpias Y >=1.2s sostenidos de contraste espacial real en perímetro (IZQ/SUP/DER).
-              // Todas las tramas con bit-slip WS2811, saturación de rail o picos aislados se descartan antes de median5.
+            } else if ((consecutiveStrongVideoFrames >= 20 && strongVideoStartTime > 0 && (now - strongVideoStartTime >= 1200)) ||
+                       (consecutiveVideoFrames >= 12 && fullScreenVideoStartTime > 0 && (now - fullScreenVideoStartTime >= 2000))) {
+              // Conmuta a Vídeo en dos escenarios limpios (tramas con bit-slip/picos ya descartadas antes de median5):
+              // 1. Vídeo multizona (Part): >=20 tramas limpias y >=1.2s de contraste real en perímetro (IZQ/SUP/DER).
+              // 2. Vídeo pantalla completa (full_screen: true): >=16 tramas limpias y >=2.0s continuos de cambios de plano
+              //    (un cambio manual puntual de color estático en la app se asienta en <0.8s y reinicia fullScreenVideoStartTime).
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
@@ -897,6 +911,7 @@ interval:
               consecutiveVideoFrames = 0;
               consecutiveStrongVideoFrames = 0;
               strongVideoStartTime = 0;
+              fullScreenVideoStartTime = 0;
               consecutiveStaticFrames = 0;
               consecutiveBlackFrames = 0;
               uniformShiftFrames = 0;
