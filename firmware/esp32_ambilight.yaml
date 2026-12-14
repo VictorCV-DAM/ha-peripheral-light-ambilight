@@ -262,7 +262,7 @@ interval:
           id(lat_sum) = 0.0f;
           id(lat_count) = 0;
 
-  - interval: 40ms
+  - interval: 36ms
     then:
       - lambda: |-
           static int fIzqR = -1, fIzqG = -1, fIzqB = -1;
@@ -416,10 +416,10 @@ interval:
           int cenR = 0, cenG = 0, cenB = 0;
           calcZoneTrimmed(startInfVirt, nInf, cenR, cenG, cenB);
 
-          // Filtrado de Mediana 5-Tap:
-          // En cable único sin GND, el batimiento entre los 50Hz de red y el muestreo de 25Hz (40ms)
-          // puede alterar hasta 2 fotogramas consecutivos. Un filtro de mediana de 5 muestras (200ms)
-          // elimina el 100% de las ráfagas transitorias de 1 y 2 fotogramas sin alterar la fidelidad cromática:
+          // Filtrado de Mediana 5-Tap con desacoplo de fase 50Hz/100Hz:
+          // Con muestreo a 36ms (1.80 x 20ms), cada muestra rota exactamente 72 grados sobre la onda de 50Hz
+          // (y 144 grados sobre el rizado de 100Hz), repartiendo las 5 muestras de median5 uniformemente
+          // en todo el ciclo de red para impedir el bloqueo de fase (beat lento de ~6 min sin GND):
           if (hIzqR[0] < 0) {
             for (int j = 0; j < 5; j++) {
               hIzqR[j] = izqR; hIzqG[j] = izqG; hIzqB[j] = izqB;
@@ -521,8 +521,12 @@ interval:
           int dColorIS = abs(izqR - supR) + abs(izqG - supG) + abs(izqB - supB);
           int dCenToHead = abs(cenR - izqR) + abs(cenG - izqG) + abs(cenB - izqB);
           int dDerToHead = abs(derR - izqR) + abs(derG - izqG) + abs(derB - izqB);
+          int dSupDer = abs(supR - derR) + abs(supG - derG) + abs(supB - derB);
+          int dSupCen = abs(supR - cenR) + abs(supG - cenG) + abs(supB - cenB);
           bool isHeadFrozenUniform = (!isBlack && prevRawIzqR >= 0 && dColorIS <= 16 && deltaIzq <= 6 && deltaSup <= 6);
           bool isIzqDerFrozenUniform = (!isBlack && prevRawIzqR >= 0 && dDerToHead <= 16 && deltaIzq <= 6 && deltaDer <= 6);
+          bool isBodyFrozenUniform = (!isBlack && prevRawSupR >= 0 && dSupDer <= 16 && dSupCen <= 16 &&
+                                      deltaSup <= 6 && deltaDer <= 6 && deltaCen <= 6);
           if (isHeadFrozenUniform) {
             if (dCenToHead >= 20 || deltaCen >= 16) {
               cenR = izqR; cenG = izqG; cenB = izqB;
@@ -642,24 +646,26 @@ interval:
             // 7. isTrulyStatic: Perímetro uniforme, congelado frame a frame y sin deriva respecto a staticRef:
             isTrulyStatic = (isPerimeterUniform && headDelta <= 8 && tempDelta <= 12 && dFromStaticRef <= 12);
 
-            // Ventana de rampa de encendido al salir de Standby (primeros 25 frames ~1.0s):
+            // Ventana de rampa de encendido al salir de Standby (primeros 28 frames ~1.0s a 36ms):
             // Una lámpara estática Govee hace fade-in uniforme (0->color) durante 0.5..1.0s.
             // Durante ese fade-in solo cuenta diversidad espacial real (hasPerimeterDiversity),
             // evitando falsos Standby -> Vídeo al encender una luz estática.
-            bool inStandbyPowerOnRamp = (currentMode == "Standby" && consecutiveAwakeFrames <= 25);
+            bool inStandbyPowerOnRamp = (currentMode == "Standby" && consecutiveAwakeFrames <= 28);
 
             if (currentMode == "Estático") {
-              if (hasPerimeterDiversity) {
+              // Si 29 de los 36 LEDs (SUP+DER+CEN) están congelados e idénticos (isBodyFrozenUniform),
+              // una desviación aislada en IZQ es un corte de fase 50Hz en los primeros 210us, NO vídeo real:
+              if (hasPerimeterDiversity && !isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames++;
-              } else if (isTrulyStatic || isPerimeterUniform) {
+              } else if (isTrulyStatic || isPerimeterUniform || isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
               } else {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 2);
               }
             } else if (inStandbyPowerOnRamp) {
-              if (hasPerimeterDiversity) {
+              if (hasPerimeterDiversity && !isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames++;
-              } else if (isTrulyStatic || isPerimeterUniform) {
+              } else if (isTrulyStatic || isPerimeterUniform || isBodyFrozenUniform) {
                 consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 3);
               }
             } else {
@@ -713,48 +719,49 @@ interval:
           std::string targetCandidate = currentMode;
 
           if (currentMode == "Standby") {
-            // Salida de Standby:
-            // - Vía rápida (~0.6s): si hay diversidad espacial multizona real sostenida (>=12 frames) -> Vídeo.
+            // Salida de Standby (base temporal 36ms/frame):
+            // - Vía rápida (~0.6s): si hay diversidad espacial multizona real sostenida (>=14 frames) -> Vídeo.
             // - Tras la rampa de encendido (>1.0s): si sigue habiendo movimiento/deriva real -> Vídeo;
-            //   si se estabiliza uniforme y congelado durante 15 frames (~0.6s) -> Estático (sin falso Vídeo al encender lámpara).
-            if (!isBlack && consecutiveAwakeFrames >= 15) {
-              if (consecutiveStrongVideoFrames >= 12) {
+            //   si se estabiliza uniforme y congelado durante 16 frames (~0.6s) -> Estático (sin falso Vídeo al encender lámpara).
+            if (!isBlack && consecutiveAwakeFrames >= 16) {
+              if (consecutiveStrongVideoFrames >= 14) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveAwakeFrames >= 38 && (consecutiveStrongVideoFrames >= 10 || consecutiveVideoFrames >= 10)) {
+              } else if (consecutiveAwakeFrames >= 42 && (consecutiveStrongVideoFrames >= 11 || consecutiveVideoFrames >= 11)) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveAwakeFrames >= 40 && consecutiveStaticFrames >= 15 && isTrulyStatic) {
+              } else if (consecutiveAwakeFrames >= 44 && consecutiveStaticFrames >= 16 && isTrulyStatic) {
                 targetCandidate = "Estático";
-              } else if (consecutiveAwakeFrames >= 65) {
+              } else if (consecutiveAwakeFrames >= 72) {
                 // Más de 2.6s encendido sin congelarse en estático -> Asumir Vídeo activo
                 targetCandidate = "Vídeo";
               }
             }
           } else if (currentMode == "Estático") {
             // Estando en Estático:
-            if (consecutiveBlackFrames >= 100) {
+            if (consecutiveBlackFrames >= 110) {
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStrongVideoFrames >= 25) {
-              // Conmuta a Vídeo ante ~1.0s (25 frames) de contraste espacial real en perímetro limpio (IZQ/SUP/DER).
-              // Inmune a barridos transitorios de batimiento 50Hz sin GND (300..600ms) y a cambios de color estático.
+            } else if (consecutiveStrongVideoFrames >= 28) {
+              // Conmuta a Vídeo ante ~1.0s (28 frames a 36ms) de contraste espacial real en perímetro limpio (IZQ/SUP/DER).
+              // Inmune a cortes de fase 50Hz sin GND (desacoplo 36ms + mayoría corporal SUP/DER/CEN) y a cambios de color estático.
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
             // Estando en Vídeo:
-            if (consecutiveBlackFrames >= 100) {
+            if (consecutiveBlackFrames >= 110) {
               // ~4.0s de negro absoluto sostenido -> Standby
               targetCandidate = "Standby";
-            } else if (consecutiveStaticFrames >= 150) {
-              // Transición a Estático: ~6.0s (150 frames) de señal perimetral uniforme y congelada.
+            } else if (consecutiveStaticFrames >= 165) {
+              // Transición a Estático: ~6.0s (165 frames a 36ms) de señal perimetral uniforme y congelada.
               targetCandidate = "Estático";
             }
           }
 
           if (targetCandidate != currentMode || id(govee_hardware_state).state != currentMode) {
             if (targetCandidate != currentMode) {
-              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d)",
+              ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u)",
                        currentMode.c_str(), targetCandidate.c_str(), spatialContrast, tempDelta,
-                       consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
+                       consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
+                       (unsigned)lastFrameInterval);
               currentMode = targetCandidate;
               currentSignalActive = (currentMode != "Standby");
               if (currentMode != "Standby") {
@@ -775,9 +782,10 @@ interval:
 
           static uint32_t lastDiagPrint = 0;
           if (now - lastDiagPrint >= 2000) {
-            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d)",
+            ESP_LOGI("mode", "Govee Hardware: %s (contrast=%d, dt=%d, vF=%d, svF=%d, sF=%d, bF=%d, dtMs=%u)",
                      currentMode.c_str(), spatialContrast, tempDelta,
-                     consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames);
+                     consecutiveVideoFrames, consecutiveStrongVideoFrames, consecutiveStaticFrames, consecutiveBlackFrames,
+                     (unsigned)lastFrameInterval);
             lastDiagPrint = now;
           }
 
