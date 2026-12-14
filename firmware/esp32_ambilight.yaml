@@ -309,6 +309,7 @@ interval:
           static int consecutiveVideoFrames = 0;
           static int consecutiveStaticFrames = 0;
           static int consecutiveStrongVideoFrames = 0;
+          static int consecutiveAwakeFrames = 0;
           static uint32_t strongVideoStartTime = 0;
           static uint32_t staticAnchorWord = 0;
           static uint32_t droppedSpkCount = 0;
@@ -330,7 +331,12 @@ interval:
             }
             prevFrameTime = now;
           } else {
-            // Si la línea está en silencio más de 5s -> Standby automático:
+            // Si llegan al menos 8 LEDs parciales, el bus WS2811 está activo (corte transitorio sin GND),
+            // NO es silencio real -> renovar lastValidFrameTime para evitar falsos Standby en Estático:
+            if (ledsLeidos >= 8) {
+              lastValidFrameTime = now;
+            }
+            // Si la línea está en silencio real (<8 LEDs) más de 5s -> Standby automático:
             if (now - lastValidFrameTime > 5000) {
               if (currentMode != "Standby") {
                 ESP_LOGW("mode", "CAMBIO DE ESTADO: %s -> Standby (sin señal > 5s)", currentMode.c_str());
@@ -339,6 +345,7 @@ interval:
                 consecutiveVideoFrames = 0;
                 consecutiveStaticFrames = 0;
                 consecutiveStrongVideoFrames = 0;
+                consecutiveAwakeFrames = 0;
                 strongVideoStartTime = 0;
                 staticAnchorWord = 0;
                 id(govee_signal_active).publish_state(false);
@@ -449,7 +456,7 @@ interval:
             }
           }
 
-          bool isRawChaos = (rawSpikes >= 2 || rawHugeJumps >= 10);
+          bool isRawChaos = (rawSpikes >= 3 || rawHugeJumps >= 10);
           bool isRawBitSlip = (rawMaxDiff >= 24 && (anchorExplained >= 28 || headExplained >= 28));
 
           if (isRawChaos || isRawBitSlip) {
@@ -458,6 +465,13 @@ interval:
             if (currentMode == "Estático") {
               consecutiveStrongVideoFrames = std::max(0, consecutiveStrongVideoFrames - 4);
               if (consecutiveStrongVideoFrames == 0) strongVideoStartTime = 0;
+            } else if (currentMode == "Standby" && isRawBitSlip && !isRawChaos) {
+              // En Standby despertando con lámpara estática encendida (headWord brillante) con bit-slip:
+              // avanzar consecutiveAwakeFrames sin contaminar median5 para despertar a Estático en ~2s (no 38s)
+              int hMax = std::max({(int)((headWord >> 16) & 0xFF), (int)((headWord >> 8) & 0xFF), (int)(headWord & 0xFF)});
+              if (hMax > 14) {
+                consecutiveAwakeFrames = std::min(consecutiveAwakeFrames + 1, 100);
+              }
             }
             if (now - lastDiagPrint >= 2000) {
               ESP_LOGI("mode", "Govee Hardware: %s [TRAMA RECHAZADA: spk=%d jumps=%d aExp=%d hExp=%d maxD=%d | dropSpk=%u dropSlip=%u dtMs=%u]",
@@ -686,7 +700,6 @@ interval:
           }
 
           // Salida de Standby por señal activa sostenida en la cabeza de la tira (IZQ/SUP):
-          static int consecutiveAwakeFrames = 0;
           if (isBlack) {
             consecutiveAwakeFrames = 0;
           } else {
@@ -835,17 +848,17 @@ interval:
             // Salida de Standby (base temporal 36ms/frame):
             // - Vía rápida (~0.6s): si hay diversidad espacial multizona real sostenida (>=14 frames) -> Vídeo.
             // - Tras la rampa de encendido (>1.0s): si sigue habiendo movimiento/deriva real -> Vídeo;
-            //   si se estabiliza uniforme y congelado durante 16 frames (~0.6s) -> Estático (sin falso Vídeo al encender lámpara).
+            //   si se estabiliza uniforme y congelado durante 12 frames (~0.45s) -> Estático.
+            // - Fallback (~2.6s): solo Vídeo si hubo actividad dinámica real (vF>=6 o svF>=6); si no, Estático.
             if (!isBlack && consecutiveAwakeFrames >= 16) {
               if (consecutiveStrongVideoFrames >= 14) {
                 targetCandidate = "Vídeo";
               } else if (consecutiveAwakeFrames >= 42 && (consecutiveStrongVideoFrames >= 11 || consecutiveVideoFrames >= 11)) {
                 targetCandidate = "Vídeo";
-              } else if (consecutiveAwakeFrames >= 44 && consecutiveStaticFrames >= 16 && isTrulyStatic) {
+              } else if (consecutiveAwakeFrames >= 40 && consecutiveStaticFrames >= 12 && isTrulyStatic) {
                 targetCandidate = "Estático";
               } else if (consecutiveAwakeFrames >= 72) {
-                // Más de 2.6s encendido sin congelarse en estático -> Asumir Vídeo activo
-                targetCandidate = "Vídeo";
+                targetCandidate = (consecutiveVideoFrames >= 6 || consecutiveStrongVideoFrames >= 6) ? "Vídeo" : "Estático";
               }
             }
           } else if (currentMode == "Estático") {
@@ -893,6 +906,7 @@ interval:
               if (currentMode == "Estático" && rawMaxDiff <= 16 && headWord != 0) {
                 staticAnchorWord = headWord;
               } else if (currentMode == "Standby") {
+                consecutiveAwakeFrames = 0;
                 staticAnchorWord = 0;
               }
             }
