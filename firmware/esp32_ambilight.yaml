@@ -732,6 +732,7 @@ interval:
           int spatialContrast = 0;
           bool isPerimeterUniform = false;
           bool isCoherentFullStripMotion = false;
+          bool isVideoActivity = false;
           bool isTrulyStatic = false;
           int dFromStaticRef = 0;
 
@@ -775,7 +776,7 @@ interval:
             //    Detección unificada para Vídeo Multizona (Part) y Vídeo Pantalla Completa (full_screen: true).
             //    En full_screen: true, contrast=0 pero isCoherentFullStripMotion (dt>=12 en toda la tira)
             //    o deriva acumulativa (dFromStaticRef>=16) identifican inequívocamente el contenido dinámico.
-            bool isVideoActivity = (hasSpatialDiversity || isCoherentFullStripMotion || hasHeadMotion || dFromStaticRef >= 16);
+            isVideoActivity = (hasSpatialDiversity || isCoherentFullStripMotion || hasHeadMotion || dFromStaticRef >= 16);
 
             // 7. isTrulyStatic: Perímetro uniforme, congelado frame a frame y sin deriva respecto a staticRef:
             isTrulyStatic = (isPerimeterUniform && headDelta <= 8 && tempDelta <= 12 && dFromStaticRef <= 12);
@@ -825,19 +826,19 @@ interval:
               driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
             } else {
               // Detector de cambios de escena suaves en full_screen: true (incluso con dt=4 por frame):
-              // Cuenta saltos de color distintos (>=22 RGB) espaciados >=700ms entre sí.
-              // Un cambio manual de lámpara estática en la app cuenta como 1 (o 2) y caduca tras 4.5s;
-              // un vídeo en pantalla completa acumula >=3 cambios seguidos en ~2.5..3.5s.
+              // Cuenta saltos de color distintos (>=26 RGB) espaciados >=1200ms entre sí.
+              // Un fundido manual de lámpara estática (0.5..1.2s) solo cuenta como 1 cambio y caduca tras 5.5s;
+              // un vídeo en pantalla completa acumula >=3 cambios distintos en ~3..4s.
               if (driftRefR < 0) {
                 driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
               }
               if (isPerimeterUniform) {
                 int dFromDriftRef = abs(izqR - driftRefR) + abs(izqG - driftRefG) + abs(izqB - driftRefB);
-                if (dFromDriftRef >= 22 && (lastUniformChangeTime == 0 || (now - lastUniformChangeTime >= 700))) {
+                if (dFromDriftRef >= 26 && (lastUniformChangeTime == 0 || (now - lastUniformChangeTime >= 1200))) {
                   uniformColorChanges++;
                   lastUniformChangeTime = now;
                   driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
-                } else if (uniformColorChanges > 0 && (now - lastUniformChangeTime > 4500)) {
+                } else if (uniformColorChanges > 0 && (now - lastUniformChangeTime > 5500)) {
                   uniformColorChanges = 0;
                   lastUniformChangeTime = 0;
                   driftRefR = izqR; driftRefG = izqG; driftRefB = izqB;
@@ -870,6 +871,12 @@ interval:
                   staticStartTime = now;
                 }
                 consecutiveStaticFrames++;
+                // En Estático, en cuanto el nuevo color estático se congela (>=3 frames),
+                // limpiar vF y fullScreenVideoStartTime al instante para eliminar el rebote a Vídeo:
+                if (currentMode == "Estático" && consecutiveStaticFrames >= 3) {
+                  consecutiveVideoFrames = 0;
+                  fullScreenVideoStartTime = 0;
+                }
                 if (consecutiveStaticFrames >= 12) {
                   consecutiveVideoFrames = 0;
                   consecutiveStrongVideoFrames = 0;
@@ -918,12 +925,12 @@ interval:
               // Pantalla/tira apagada en negro durante ~4.0s -> Standby
               targetCandidate = "Standby";
             } else if ((consecutiveStrongVideoFrames >= 20 && strongVideoStartTime > 0 && (now - strongVideoStartTime >= 1200)) ||
-                       (consecutiveVideoFrames >= 12 && fullScreenVideoStartTime > 0 && (now - fullScreenVideoStartTime >= 2000)) ||
-                       (uniformColorChanges >= 3)) {
-              // Conmuta a Vídeo en tres escenarios limpios (tramas con bit-slip/picos ya descartadas antes de median5):
+                       (!isTrulyStatic && uniformColorChanges >= 3) ||
+                       (!isTrulyStatic && isVideoActivity && consecutiveVideoFrames >= 14 && fullScreenVideoStartTime > 0 && (now - fullScreenVideoStartTime >= 3000))) {
+              // Conmuta a Vídeo en tres escenarios limpios (nunca si el color ya está congelado en isTrulyStatic):
               // 1. Vídeo multizona (Part): >=20 tramas limpias y >=1.2s de contraste real en perímetro (IZQ/SUP/DER).
-              // 2. Vídeo pantalla completa rápido: >=12 tramas limpias y >=2.0s de actividad continua.
-              // 3. Vídeo pantalla completa suave (dt=4/frame): >=3 cambios de color distintos (>=22 RGB, espaciados >=700ms).
+              // 2. Vídeo pantalla completa suave: >=3 cambios de color distintos (>=26 RGB, espaciados >=1.2s).
+              // 3. Vídeo pantalla completa rápido: >=14 tramas limpias y >=3.0s de actividad ininterrumpida.
               targetCandidate = "Vídeo";
             }
           } else if (currentMode == "Vídeo") {
